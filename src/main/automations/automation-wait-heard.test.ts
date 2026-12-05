@@ -10,7 +10,10 @@ import {
   EVENT_ONLY_SCHEDULE,
   type AutomationRunEvent
 } from '../../shared/automation-event-triggers'
-import type { Automation } from '../../shared/automations/automation-definition'
+import type {
+  Automation,
+  AutomationCreateInput
+} from '../../shared/automations/automation-definition'
 import type { AutomationRun } from '../../shared/automations/history/automation-run'
 import type {
   AgentJournalRenderItem,
@@ -105,24 +108,19 @@ describe('a re-made pull request wait', () => {
 
   /** `automations watch-pr`, run from `caller` (a chat's agent, or none). */
   async function watchPr(pr: string, caller: string | undefined, botId = 'b1') {
-    const wait = {
+    const wait: AutomationCreateInput = {
       name: `PR ${pr}`,
       prompt: 'Read the PR fresh.',
       agentId: 'claude',
       projectId: 'r1',
-      workspaceMode: 'existing' as const,
+      workspaceMode: 'existing',
       workspaceId: 'r1::wt1',
       timezone: 'UTC',
       ...EVENT_ONLY_SCHEDULE,
-      bot: {
-        botId,
-        runsIn: 'chat' as const,
-        chat: { sessionId: CHAT },
-        resultsTo: 'chat' as const
-      },
+      bot: { botId, runsIn: 'chat', chat: { sessionId: CHAT }, resultsTo: 'chat' },
       on: (['ci_finished', 'pr_conflicted', 'review'] as const).map((event) => ({
         id: event,
-        source: 'github' as const,
+        source: 'github',
         event,
         subject: pr
       })),
