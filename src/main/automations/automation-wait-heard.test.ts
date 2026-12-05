@@ -62,7 +62,10 @@ describe('a re-made pull request wait', () => {
     })
   }
 
-  function event(kind: 'ci_finished' | 'pr_conflicted' | 'review', key: string): AutomationRunEvent {
+  function event(
+    kind: 'ci_finished' | 'pr_conflicted' | 'review',
+    key: string
+  ): AutomationRunEvent {
     return {
       // The rules keep the ids they were made with, so each wait's rule on `kind` has this one.
       triggerId: kind,

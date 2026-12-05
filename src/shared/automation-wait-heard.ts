@@ -1,6 +1,6 @@
 // A pull request's CI and conflict state a wait already heard when it was made, so a re-made wait
-// doesn't wake on what woke the one before it. Orca Cloud tells a newly made wait the pull request's
-// current state again, under the key the earlier wait got it with.
+// doesn't wake on what woke the one before it. Orca Cloud tells a newly made wait the pull
+// request's current state again, under the key the earlier wait got it with.
 import type { Automation } from './automations/automation-definition'
 import type { AutomationRun } from './automations/history/automation-run'
 import type { AutomationRunEvent } from './automation-event-triggers'
@@ -22,9 +22,9 @@ function prSubjects(automation: Pick<Automation, 'on'>): string[] {
   )
 }
 
-/** The keys of the CI and conflict events the bot's other waits on the same pull request heard: what
- *  each started a run on (a refused or missed one never woke the bot), and what each had already heard
- *  when it was made, since the wait before it is deleted once its run ends. */
+/** The keys of the CI and conflict events the bot's other waits on the same pull request heard:
+ *  what each started a run on (a refused or missed one never woke the bot), and what each had
+ *  already heard when it was made, since the wait before it is deleted once its run ends. */
 export function heardPrState(
   wait: Pick<Automation, 'bot' | 'on' | 'once'>,
   automations: readonly Pick<Automation, 'id' | 'bot' | 'on' | 'once'>[],
