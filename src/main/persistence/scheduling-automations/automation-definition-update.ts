@@ -207,6 +207,10 @@ export function mergeAutomationUpdate(
   if (retainContexts && !Object.hasOwn(current, 'sourceContext')) {
     delete merged.sourceContext
   }
+  // What a wait already heard is the host's own, so a client's new deadline keeps it.
+  if (definedUpdates.once && current.once?.heard) {
+    merged.once = { ...definedUpdates.once, heard: current.once.heard }
+  }
   applyAutomationSetupTrust(merged, definedUpdates, current)
   delete merged.launchSetup
   for (const key of ['surface', 'launchPreferences', 'agentArgs', 'extraAgentArgs'] as const) {

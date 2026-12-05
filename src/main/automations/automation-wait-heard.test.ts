@@ -62,7 +62,7 @@ describe('a re-made pull request wait', () => {
     })
   }
 
-  function event(kind: 'ci_finished' | 'review', key: string): AutomationRunEvent {
+  function event(kind: 'ci_finished' | 'pr_conflicted' | 'review', key: string): AutomationRunEvent {
     return {
       // The rules keep the ids they were made with, so each wait's rule on `kind` has this one.
       triggerId: kind,
@@ -76,11 +76,21 @@ describe('a re-made pull request wait', () => {
     }
   }
 
+  /** The wait woke on the event: its run started. */
+  function woke(wait: { id: string }, heard: AutomationRunEvent) {
+    const automation = store.listAutomations().find((entry) => entry.id === wait.id)
+    if (!automation) {
+      throw new Error('Wait not found.')
+    }
+    const run = store.createAutomationRun(automation, heard.occurredAt, 'event', heard)
+    store.updateAutomationRun({ runId: run.id, status: 'dispatched' })
+  }
+
   it("starts nothing on the state its bot's last wait woke on, and runs on anything new", () => {
     const passed = event('ci_finished', `ci-finished:1:${HEAD}:1`)
     const last = watch()
     // The last wait woke on CI passing, and its run (still going) makes the next wait.
-    store.createAutomationRun(last, passed.occurredAt, 'event', passed)
+    woke(last, passed)
     const next = watch()
 
     expect(takingAutomation(store, next.id, passed)).toBeNull()
@@ -92,20 +102,36 @@ describe('a re-made pull request wait', () => {
     expect(takingAutomation(store, next.id, event('review', 'review-1'))?.id).toBe(next.id)
   })
 
-  it('still runs on state a refused run never woke the bot on', () => {
+  it('still runs on state a refused or not yet started run never woke the bot on', () => {
     const passed = event('ci_finished', `ci-finished:1:${HEAD}:1`)
-    const last = watch()
-    const refused = store.createAutomationRun(last, passed.occurredAt, 'event', passed)
+    const refused = store.createAutomationRun(watch(), passed.occurredAt, 'event', passed)
     store.updateAutomationRun({ runId: refused.id, status: 'skipped_unavailable' })
+    const conflicted = event('pr_conflicted', 'pr-conflicted:1:482:1')
+    store.createAutomationRun(watch(), conflicted.occurredAt, 'event', conflicted)
     const next = watch()
 
     expect(takingAutomation(store, next.id, passed)?.id).toBe(next.id)
+    expect(takingAutomation(store, next.id, conflicted)?.id).toBe(next.id)
+  })
+
+  it('keeps what earlier waits heard after they are deleted, and through a new deadline', () => {
+    const passed = event('ci_finished', `ci-finished:1:${HEAD}:1`)
+    const first = watch()
+    woke(first, passed)
+    const second = watch()
+    store.deleteAutomation(first.id)
+    const conflicted = event('pr_conflicted', 'pr-conflicted:1:482:1')
+    woke(second, conflicted)
+    const third = watch()
+    store.updateAutomation(third.id, { once: { by: Date.now() + 2 * 60 * 60 * 1000 } })
+
+    expect(takingAutomation(store, third.id, passed)).toBeNull()
+    expect(takingAutomation(store, third.id, conflicted)).toBeNull()
   })
 
   it("still runs on state only another bot's wait heard", () => {
     const passed = event('ci_finished', `ci-finished:1:${HEAD}:1`)
-    const other = watch('b2')
-    store.createAutomationRun(other, passed.occurredAt, 'event', passed)
+    woke(watch('b2'), passed)
     const next = watch()
 
     expect(takingAutomation(store, next.id, passed)?.id).toBe(next.id)

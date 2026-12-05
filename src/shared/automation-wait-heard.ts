@@ -12,34 +12,47 @@ function isPrState(event: Pick<AutomationRunEvent, 'source' | 'event'>): boolean
   return event.source === 'github' && HEARD_KINDS.includes(event.event)
 }
 
-/** The keys of the CI and conflict events the bot's other waits on the same pull request started a
- *  run on; a refused or missed one never woke the bot, so it isn't heard. */
+// A long-watched pull request's keys, newest kept; older ones are past the cloud's resend.
+const MAX_HEARD = 50
+
+/** The pull requests the automation follows the CI or conflict state of, by subject. */
+function prSubjects(automation: Pick<Automation, 'on'>): string[] {
+  return (automation.on ?? []).flatMap((rule) =>
+    isPrState(rule) && 'subject' in rule && rule.subject ? [rule.subject.toLowerCase()] : []
+  )
+}
+
+/** The keys of the CI and conflict events the bot's other waits on the same pull request heard: what
+ *  each started a run on (a refused or missed one never woke the bot), and what each had already heard
+ *  when it was made, since the wait before it is deleted once its run ends. */
 export function heardPrState(
   wait: Pick<Automation, 'bot' | 'on' | 'once'>,
-  automations: readonly Pick<Automation, 'id' | 'bot' | 'once'>[],
+  automations: readonly Pick<Automation, 'id' | 'bot' | 'on' | 'once'>[],
   runs: readonly Pick<AutomationRun, 'automationId' | 'event' | 'status'>[]
 ): string[] {
   const botId = wait.bot?.botId
-  const subjects = new Set(
-    (wait.on ?? []).flatMap((rule) =>
-      isPrState(rule) && 'subject' in rule && rule.subject ? [rule.subject.toLowerCase()] : []
-    )
-  )
+  const subjects = new Set(prSubjects(wait))
   if (!wait.once || !botId || subjects.size === 0) {
     return []
   }
-  const waits = new Set(
-    automations.filter((entry) => entry.once && entry.bot?.botId === botId).map(({ id }) => id)
+  const waits = automations.filter(
+    (entry) =>
+      entry.once &&
+      entry.bot?.botId === botId &&
+      prSubjects(entry).some((subject) => subjects.has(subject))
   )
-  return runs.flatMap(({ automationId, event, status }) =>
-    waits.has(automationId) &&
-    !status.startsWith('skipped_') &&
+  const ids = new Set(waits.map(({ id }) => id))
+  const started = runs.flatMap(({ automationId, event, status }) =>
+    ids.has(automationId) &&
+    (status === 'dispatched' || status === 'completed') &&
     event &&
     isPrState(event) &&
     subjects.has(event.subject?.toLowerCase() ?? '')
       ? [event.key]
       : []
   )
+  const inherited = waits.flatMap((entry) => entry.once?.heard ?? [])
+  return [...new Set([...inherited, ...started])].slice(-MAX_HEARD)
 }
 
 /** The event is pull request state the wait had already heard when it was made. */
