@@ -667,6 +667,7 @@
     "accounts.antigravityLoginUnsubscribe",
     "accounts.antigravityMoveUnheldTerminals",
     "accounts.antigravityRemove",
+    "accounts.antigravityRename",
     "accounts.antigravityReadCurrent",
     "accounts.antigravityReorder",
     "accounts.antigravitySelect",
