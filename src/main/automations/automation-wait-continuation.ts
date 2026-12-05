@@ -3,7 +3,10 @@
 // later message in the same chat, or a run its chat never took makes a wait that hears it all.
 import type { Automation } from '../../shared/automations/automation-definition'
 import type { ReadonlyAutomationRun } from '../../shared/automations/history/automation-run'
-import type { AgentJournalSnapshot } from '../../shared/agent-session/journal/agent-session-journal-types'
+import type {
+  AgentJournalRenderItem,
+  AgentJournalSnapshot
+} from '../../shared/agent-session/journal/agent-session-journal-types'
 import type { AgentSessionSendResult } from '../../shared/agent-session/agent-session-wire'
 import { isRunningAgentJournalTurn } from '../../shared/agent-session/lifecycle/records/agent-session-turn-record'
 import { continuedHeard, isPrStateEvent, prStateSubjects } from '../../shared/automation-wait-heard'
@@ -20,20 +23,26 @@ export type AutomationRunChatReads = {
     inputIds: readonly string[]
   ) => Promise<AgentJournalSnapshot>
   queuedSendAnswer: (sessionId: string, messageId: string) => Promise<AgentSessionSendResult | null>
+  /** A turn by its item id: the run's read returns only a turn the prompt opened. */
+  turnItem: (sessionId: string, itemId: string) => Promise<AgentJournalRenderItem | null>
 }
 
 /** A turn still running took the prompt: opened by it, or steered into it. */
-export function runningTurnTook(
-  snapshot: AgentJournalSnapshot,
-  messageId: string,
-  queued: AgentSessionSendResult | null
-): boolean {
+async function runningTurnTook(
+  chat: AutomationRunChatReads,
+  sessionId: string,
+  messageId: string
+): Promise<boolean> {
+  const [snapshot, queued] = await Promise.all([
+    chat.automationRun(sessionId, messageId, [messageId]),
+    chat.queuedSendAnswer(sessionId, messageId)
+  ])
   const { submission, turnItem } = resolveChatAutomationRun(snapshot, messageId, '', queued)
   if (!submission || submission.dispatchState !== 'accepted') {
     return false
   }
   const joined = submission.answeredInTurn?.turnItemId
-  const turn = turnItem ?? snapshot.items.find((item) => item.itemId === joined)
+  const turn = turnItem ?? (joined ? await chat.turnItem(sessionId, joined) : null)
   return isRunningAgentJournalTurn(turn?.body)
 }
 
@@ -71,16 +80,17 @@ export async function heardFromCallerTurn(
         subjects.has(run.event.subject?.toLowerCase() ?? '')
     )
     .sort((a, b) => b.createdAt - a.createdAt)
-  for (const run of ran) {
-    const messageId = automationRunOperationId(run, 'run-message')
-    const [snapshot, queued] = await Promise.all([
-      deps.chat.automationRun(callerSessionId, messageId, [messageId]),
-      deps.chat.queuedSendAnswer(callerSessionId, messageId)
-    ])
-    const from = waits.get(run.automationId)
-    if (from && run.event && runningTurnTook(snapshot, messageId, queued)) {
-      return continuedHeard(wait, from, run.event)
+  try {
+    for (const run of ran) {
+      const messageId = automationRunOperationId(run, 'run-message')
+      const from = waits.get(run.automationId)
+      if (from && run.event && (await runningTurnTook(deps.chat, callerSessionId, messageId))) {
+        return continuedHeard(wait, from, run.event)
+      }
     }
+  } catch (error) {
+    // An unreadable chat must not stop the wait being made; it hears everything, as before.
+    console.warn('[automations] could not read the calling chat for a re-made wait:', error)
   }
   return []
 }
@@ -109,7 +119,14 @@ export async function heardFromCaller(
     {
       automations: runtime.listAutomationsForScope().automations,
       runs: (ids) => runtime.listAutomationRunsByAutomation(ids),
-      chat
+      chat: {
+        automationRun: chat.automationRun,
+        queuedSendAnswer: chat.queuedSendAnswer,
+        turnItem: async (sessionId, itemId) => {
+          const reads = await chat.journalReads(sessionId)
+          return await reads.item(await reads.canonicalItemId(itemId))
+        }
+      }
     },
     callerSessionId,
     wait

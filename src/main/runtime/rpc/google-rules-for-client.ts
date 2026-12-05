@@ -1,5 +1,6 @@
 // A client from before Google rules counts every Gmail or Calendar rule as a missing connector and
 // throws naming it, so it gets each automation without them. Local callers and newer clients see all.
+// No client gets what a wait already heard.
 import { isGoogleTrigger } from '../../../shared/automation-google-triggers'
 import type { Automation } from '../../../shared/automations/automation-definition'
 import { GOOGLE_TRIGGERS_RUNTIME_CAPABILITY } from '../../../shared/google/google-connect-types'
@@ -19,9 +20,19 @@ function withoutGoogle<A extends Pick<Automation, 'on'>>(automation: A): A {
   return { ...automation, on: automation.on.filter((rule) => !isGoogleTrigger(rule)) }
 }
 
-export function automationForClient<A extends Pick<Automation, 'on'>>(
+/** What a wait already heard stays on this host, where its events are admitted. */
+function withoutHeard<A extends Pick<Automation, 'once'>>(automation: A): A {
+  if (!automation.once?.heard) {
+    return automation
+  }
+  const { heard: _heard, ...once } = automation.once
+  return { ...automation, once }
+}
+
+export function automationForClient<A extends Pick<Automation, 'on' | 'once'>>(
   automation: A,
   context: Pick<RpcContext, 'clientCapabilities'>
 ): A {
-  return readsGoogleRules(context) ? automation : withoutGoogle(automation)
+  const shown = withoutHeard(automation)
+  return readsGoogleRules(context) ? shown : withoutGoogle(shown)
 }

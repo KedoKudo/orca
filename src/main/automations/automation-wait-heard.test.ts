@@ -23,6 +23,7 @@ import { agentJournalSubmissionKey } from '../../shared/agent-session/journal/ag
 import { takingAutomation } from './automation-trigger-runs'
 import { heardFromCallerTurn, type AutomationRunChatReads } from './automation-wait-continuation'
 import { automationRunOperationId } from './launch/automation-run-operation'
+import { automationForClient } from '../runtime/rpc/google-rules-for-client'
 
 vi.mock('electron', () => ({
   app: { getPath: () => testState.dir },
@@ -79,15 +80,39 @@ describe('a re-made pull request wait', () => {
   /** Each chat's journal, as the run's prompt and the turns that took it leave it. */
   let journals: Map<string, ChatJournal>
   let turns: number
+  let unreadable: boolean
 
   const chat: AutomationRunChatReads = {
-    automationRun: async (sessionId) => ({
-      sessionId,
-      cursor: { epoch: 'e', sequence: turns },
-      submissions: journals.get(sessionId)?.submissions ?? [],
-      items: journals.get(sessionId)?.items ?? []
-    }),
-    queuedSendAnswer: async () => null
+    // As the journal reads a run: its own sends, and only the turns they opened.
+    automationRun: async (sessionId, messageId, inputIds) => {
+      if (unreadable) {
+        throw new Error('The chat host stopped.')
+      }
+      const ids = new Set([messageId, ...inputIds])
+      const journal = journals.get(sessionId)
+      const submissions = (journal?.submissions ?? []).filter((send) =>
+        ids.has(send.clientMessageId)
+      )
+      const opened = new Set(
+        submissions.flatMap((send) => [
+          agentJournalSubmissionKey(send.clientMessageId),
+          ...(send.answeredInTurn?.via === 'start' ? [send.answeredInTurn.turnItemId] : [])
+        ])
+      )
+      return {
+        sessionId,
+        cursor: { epoch: 'e', sequence: turns },
+        submissions,
+        items: (journal?.items ?? []).filter(
+          (item) =>
+            opened.has(item.itemId) ||
+            (item.body.kind === 'turn' && opened.has(item.body.userItemId ?? ''))
+        )
+      }
+    },
+    queuedSendAnswer: async () => null,
+    turnItem: async (sessionId, itemId) =>
+      journals.get(sessionId)?.items.find((item) => item.itemId === itemId) ?? null
   }
 
   beforeEach(async () => {
@@ -98,6 +123,7 @@ describe('a re-made pull request wait', () => {
     store.addRepo({ id: 'r1', path: '/repo', displayName: 'test', badgeColor: '#fff', addedAt: 1 })
     journals = new Map()
     turns = 0
+    unreadable = false
   })
 
   afterEach(async () => {
@@ -182,6 +208,20 @@ describe('a re-made pull request wait', () => {
         userItemId: agentJournalSubmissionKey(messageId)
       }
     })
+  }
+
+  /** `session`'s agent was busy on a user's message, and the run's prompt was steered into that
+   *  running turn instead of opening its own. */
+  function steered(session: string, run: AutomationRun) {
+    took(session, run)
+    const journal = journals.get(session)
+    const submission = journal?.submissions.at(-1)
+    const turn = journal?.items.at(-1)
+    if (!submission || turn?.body.kind !== 'turn') {
+      throw new Error('No turn took the prompt.')
+    }
+    turn.body.userItemId = agentJournalSubmissionKey('user-message')
+    submission.answeredInTurn = { turnItemId: turn.itemId, via: 'steer' }
   }
 
   /** The chat's running turns end, as a turn does before the chat takes its next message. */
@@ -312,5 +352,35 @@ describe('a re-made pull request wait', () => {
       bot: { botId: 'b2', runsIn: 'chat', chat: { sessionId: CHAT }, resultsTo: 'chat' }
     })
     expect(wakes(next, [passed])).toEqual([true])
+  })
+
+  it('counts a prompt steered into the turn already running', async () => {
+    const PR = 'stablyai/orca#54160'
+    const passed = ciFinished(PR, HEAD_A, 1, 'passed')
+    steered(CHAT, wake(await watchPr(PR, undefined), passed))
+    expect(wakes(await watchPr(PR, CHAT), [passed])).toEqual([false])
+  })
+
+  it('still makes the wait when the chat cannot be read, and it hears everything', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const PR = 'stablyai/orca#54160'
+    const passed = ciFinished(PR, HEAD_A, 1, 'passed')
+    took(CHAT, wake(await watchPr(PR, undefined), passed))
+    unreadable = true
+    expect(wakes(await watchPr(PR, CHAT), [passed])).toEqual([true])
+    expect(warn).toHaveBeenCalledOnce()
+    warn.mockRestore()
+  })
+
+  it('never shows a client what the wait heard', async () => {
+    const PR = 'stablyai/orca#54160'
+    const passed = ciFinished(PR, HEAD_A, 1, 'passed')
+    took(CHAT, wake(await watchPr(PR, undefined), passed))
+    const next = await watchPr(PR, CHAT)
+    expect(next.once?.heard).toHaveLength(1)
+    for (const capabilities of [undefined, []]) {
+      const shown = automationForClient(next, { clientCapabilities: capabilities })
+      expect(shown.once).toEqual({ by: next.once?.by })
+    }
   })
 })
