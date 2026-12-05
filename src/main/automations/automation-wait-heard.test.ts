@@ -87,13 +87,14 @@ describe('a re-made pull request wait', () => {
     }
     const run = store.createAutomationRun(automation, heard.occurredAt, 'event', heard)
     store.updateAutomationRun({ runId: run.id, status: 'dispatched' })
+    return run.id
   }
 
   it("starts nothing on the state its bot's last wait woke on, and runs on anything new", () => {
     const passed = event('ci_finished', `ci-finished:1:${HEAD}:1`)
     const last = watch()
     // The last wait woke on CI passing, and its run (still going) makes the next wait.
-    woke(last, passed)
+    const run = woke(last, passed)
     const next = watch()
 
     expect(takingAutomation(store, next.id, passed)).toBeNull()
@@ -103,6 +104,11 @@ describe('a re-made pull request wait', () => {
     const pushed = event('ci_finished', `ci-finished:1:${'b'.repeat(40)}:1`)
     expect(takingAutomation(store, next.id, pushed)?.id).toBe(next.id)
     expect(takingAutomation(store, next.id, event('review', 'review-1'))?.id).toBe(next.id)
+
+    // A run that failed after it was dispatched still woke the bot.
+    store.deleteAutomation(next.id)
+    store.updateAutomationRun({ runId: run, status: 'dispatch_failed' })
+    expect(takingAutomation(store, watch().id, passed)).toBeNull()
   })
 
   it('still runs on state a refused or not yet started run never woke the bot on', () => {
@@ -130,6 +136,12 @@ describe('a re-made pull request wait', () => {
 
     expect(takingAutomation(store, third.id, passed)).toBeNull()
     expect(takingAutomation(store, third.id, conflicted)).toBeNull()
+
+    // Moved to a bot that heard none of it, the wait takes it all again.
+    store.updateAutomation(third.id, {
+      bot: { botId: 'b2', runsIn: 'chat', chat: { sessionId: 'chat-2' }, resultsTo: 'chat' }
+    })
+    expect(takingAutomation(store, third.id, passed)?.id).toBe(third.id)
   })
 
   it("still runs on state only another bot's wait heard", () => {

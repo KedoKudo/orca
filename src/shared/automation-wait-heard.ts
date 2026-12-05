@@ -23,12 +23,13 @@ function prSubjects(automation: Pick<Automation, 'on'>): string[] {
 }
 
 /** The keys of the CI and conflict events the bot's other waits on the same pull request heard:
- *  what each started a run on (a refused or missed one never woke the bot), and what each had
- *  already heard when it was made, since the wait before it is deleted once its run ends. */
+ *  what each started a run on (one refused, missed or not yet started never woke the bot), and
+ *  what each had already heard when it was made, since the wait before it is deleted once its run
+ *  ends. */
 export function heardPrState(
   wait: Pick<Automation, 'bot' | 'on' | 'once'>,
   automations: readonly Pick<Automation, 'id' | 'bot' | 'on' | 'once'>[],
-  runs: readonly Pick<AutomationRun, 'automationId' | 'event' | 'status'>[]
+  runs: readonly Pick<AutomationRun, 'automationId' | 'event' | 'status' | 'dispatchedAt'>[]
 ): string[] {
   const botId = wait.bot?.botId
   const subjects = new Set(prSubjects(wait))
@@ -42,9 +43,10 @@ export function heardPrState(
       prSubjects(entry).some((subject) => subjects.has(subject))
   )
   const ids = new Set(waits.map(({ id }) => id))
-  const started = runs.flatMap(({ automationId, event, status }) =>
+  // Dispatched, even if it failed later, or completed (an in-turn run never dispatches).
+  const started = runs.flatMap(({ automationId, event, status, dispatchedAt }) =>
     ids.has(automationId) &&
-    (status === 'dispatched' || status === 'completed') &&
+    (dispatchedAt !== null || status === 'completed') &&
     event &&
     isPrState(event) &&
     subjects.has(event.subject?.toLowerCase() ?? '')

@@ -40,6 +40,7 @@ import {
   sshTargetGenerationForConnection
 } from './automation-owner-projection'
 import type { AutomationDefinitionOperations } from './automation-definition-operations'
+import { heardPrState } from '../../../shared/automation-wait-heard'
 
 export type AutomationBatchUpdate = { id: string; updates: AutomationUpdateInput }
 
@@ -207,8 +208,17 @@ export function mergeAutomationUpdate(
   if (retainContexts && !Object.hasOwn(current, 'sourceContext')) {
     delete merged.sourceContext
   }
-  // What a wait already heard is the host's own, so a client's new deadline keeps it.
-  if (definedUpdates.once && current.once?.heard) {
+  // What a wait already heard is the host's own: a client's new deadline keeps it, and a wait
+  // moved to another bot hears what that bot heard instead.
+  if (merged.once && merged.bot?.botId !== current.bot?.botId) {
+    const { heard: _previousBot, ...once } = merged.once
+    const heard = heardPrState(
+      merged,
+      (operations.state.automations ?? []).filter((entry) => entry.id !== current.id),
+      operations.state.automationRuns ?? []
+    )
+    merged.once = heard.length > 0 ? { ...once, heard } : once
+  } else if (definedUpdates.once && current.once?.heard) {
     merged.once = { ...definedUpdates.once, heard: current.once.heard }
   }
   applyAutomationSetupTrust(merged, definedUpdates, current)
