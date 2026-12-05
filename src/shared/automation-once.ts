@@ -9,7 +9,8 @@ import { groupedBy } from './collections/grouped-by'
 /** Absent `by`: it runs only if an event comes, and ends unrun WAIT_EXPIRY_MS after it was made. */
 export type AutomationOnce = {
   by?: number
-  /** Set when it is made (heardPrState): pull request state events it starts nothing on. */
+  /** Set when the run its last wait started makes it (continuedHeard): pull request state it
+   *  starts nothing on. */
   heard?: string[]
 }
 

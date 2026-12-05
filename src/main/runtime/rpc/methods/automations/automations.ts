@@ -19,6 +19,7 @@ import { automationForClient, readsGoogleRules } from '../../google-rules-for-cl
 import { targetInCallerChat, withCallerHome } from './runs-in-caller-chat'
 import type { Automation } from '../../../../../shared/automations/automation-definition'
 import { onceClaimed } from '../../../../../shared/automation-once'
+import { heardFromCaller } from '../../../../automations/automation-wait-continuation'
 
 function mutationOwner(
   id: string,
@@ -123,7 +124,13 @@ export const AUTOMATION_METHODS = [
           : params.bot
       const bot = inChat && withCallerHome(context.runtime, caller, inChat)
       const { plugin } = context
-      const input = { ...params, bot }
+      // Only this host reads its chat, so the wait hears what the run it is made from woke on.
+      const heard = await heardFromCaller(context.runtime, caller, { ...params, bot })
+      const input = {
+        ...params,
+        bot,
+        ...(params.once && heard.length > 0 ? { once: { ...params.once, heard } } : {})
+      }
       const automation = plugin
         ? await context.runtime.createAutomation(
             // Provenance comes from the in-process caller only; params cannot claim it.

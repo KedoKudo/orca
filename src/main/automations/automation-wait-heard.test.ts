@@ -1,5 +1,6 @@
 // A watch-pr wait re-made from the run its last wait woke: Orca Cloud tells the new wait the pull
-// request's current state again under the same key, which must not wake it a second time.
+// request's current state again under the same key, which must not wake it a second time. Only the
+// run's own running turn continues the watch; events are shaped as the connector sends them.
 import { closeTestStores, createStore, testState } from '../persistence/persistence-test-harness'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -9,7 +10,16 @@ import {
   EVENT_ONLY_SCHEDULE,
   type AutomationRunEvent
 } from '../../shared/automation-event-triggers'
+import type { Automation } from '../../shared/automations/automation-definition'
+import type { AutomationRun } from '../../shared/automations/history/automation-run'
+import type {
+  AgentJournalRenderItem,
+  AgentJournalSubmission
+} from '../../shared/agent-session/journal/agent-session-journal-types'
+import { agentJournalSubmissionKey } from '../../shared/agent-session/journal/agent-session-journal-item-key'
 import { takingAutomation } from './automation-trigger-runs'
+import { heardFromCallerTurn, type AutomationRunChatReads } from './automation-wait-continuation'
+import { automationRunOperationId } from './launch/automation-run-operation'
 
 vi.mock('electron', () => ({
   app: { getPath: () => testState.dir },
@@ -20,18 +30,71 @@ vi.mock('electron', () => ({
   }
 }))
 
-const PR = 'stablyai/orca#482'
-const HEAD = 'a'.repeat(40)
+const NOW = Date.parse('2026-12-05T18:11:25Z')
+const HEAD_A = 'a'.repeat(40)
+const HEAD_B = 'b'.repeat(40)
+const CHAT = 'chat-ranger'
+const TEAMMATE = 'chat-teammate'
+
+/** The connector's ci_finished: once per result on a head, keyed by its generation. */
+function ciFinished(pr: string, head: string, gen: number, result: 'passed' | 'failed') {
+  const text =
+    result === 'passed'
+      ? `All 12 checks passed on ${head.slice(0, 7)}. Mergeable: yes.`
+      : `CI finished on ${head.slice(0, 7)}: 1 of 12 did not pass: lint (failure). Mergeable: yes.`
+  return prEvent(pr, 'ci_finished', `ci-finished:777:${head}:${gen}`, `${text} [result=${result}]`)
+}
+
+/** The connector's pr_conflicted: once per conflict, a new one after a push that still conflicts. */
+function prConflicted(pr: string, gen: number) {
+  const key = `pr-conflicted:777:${pr.split('#')[1]}:${gen}`
+  return prEvent(pr, 'pr_conflicted', key, 'Conflicts with main.')
+}
+
+function prEvent(
+  pr: string,
+  event: 'ci_finished' | 'pr_conflicted' | 'review',
+  key: string,
+  text: string
+): AutomationRunEvent {
+  // After any wait here is made, so only what it heard can refuse it.
+  return {
+    triggerId: event,
+    source: 'github',
+    event,
+    key,
+    subject: pr,
+    occurredAt: NOW + 60_000,
+    text
+  }
+}
+
+type ChatJournal = { submissions: AgentJournalSubmission[]; items: AgentJournalRenderItem[] }
 
 describe('a re-made pull request wait', () => {
   let store: Awaited<ReturnType<typeof createStore>>
+  /** Each chat's journal, as the run's prompt and the turns that took it leave it. */
+  let journals: Map<string, ChatJournal>
+  let turns: number
+
+  const chat: AutomationRunChatReads = {
+    automationRun: async (sessionId) => ({
+      sessionId,
+      cursor: { epoch: 'e', sequence: turns },
+      submissions: journals.get(sessionId)?.submissions ?? [],
+      items: journals.get(sessionId)?.items ?? []
+    }),
+    queuedSendAnswer: async () => null
+  }
 
   beforeEach(async () => {
     testState.dir = mkdtempSync(join(tmpdir(), 'orca-wait-heard-test-'))
     vi.useFakeTimers({ toFake: ['Date'] })
-    vi.setSystemTime(new Date('2026-12-05T08:00:00Z'))
+    vi.setSystemTime(NOW)
     store = await createStore()
     store.addRepo({ id: 'r1', path: '/repo', displayName: 'test', badgeColor: '#fff', addedAt: 1 })
+    journals = new Map()
+    turns = 0
   })
 
   afterEach(async () => {
@@ -40,115 +103,216 @@ describe('a re-made pull request wait', () => {
     rmSync(testState.dir, { recursive: true, force: true })
   })
 
-  /** A wait as `automations watch-pr` makes it. */
-  function watch(botId = 'b1') {
-    return store.createAutomation({
-      name: `PR ${PR}`,
+  /** `automations watch-pr`, run from `caller` (a chat's agent, or none). */
+  async function watchPr(pr: string, caller: string | undefined, botId = 'b1') {
+    const wait = {
+      name: `PR ${pr}`,
       prompt: 'Read the PR fresh.',
       agentId: 'claude',
       projectId: 'r1',
-      workspaceMode: 'existing',
+      workspaceMode: 'existing' as const,
       workspaceId: 'r1::wt1',
       timezone: 'UTC',
       ...EVENT_ONLY_SCHEDULE,
-      bot: { botId, runsIn: 'chat', chat: { sessionId: 'chat-1' }, resultsTo: 'chat' },
+      bot: {
+        botId,
+        runsIn: 'chat' as const,
+        chat: { sessionId: CHAT },
+        resultsTo: 'chat' as const
+      },
       on: (['ci_finished', 'pr_conflicted', 'review'] as const).map((event) => ({
         id: event,
         source: 'github' as const,
         event,
-        subject: PR
+        subject: pr
       })),
-      once: { by: Date.now() + 60 * 60 * 1000 }
+      once: { by: NOW + 2 * 60 * 60 * 1000 }
+    }
+    const heard = await heardFromCallerTurn(
+      {
+        automations: store.listAutomations(),
+        runs: (ids) => store.listAutomationRunsByAutomation(ids),
+        chat
+      },
+      caller,
+      wait
+    )
+    return store.createAutomation({
+      ...wait,
+      once: heard.length > 0 ? { ...wait.once, heard } : wait.once
     })
   }
 
-  function event(
-    kind: 'ci_finished' | 'pr_conflicted' | 'review',
-    key: string
-  ): AutomationRunEvent {
-    return {
-      // The rules keep the ids they were made with, so each wait's rule on `kind` has this one.
-      triggerId: kind,
-      source: 'github',
-      event: kind,
-      key,
-      subject: PR,
-      // After any wait here is made, so only what it heard can refuse it.
-      occurredAt: Date.now() + 60_000,
-      text: 'All 12 checks passed on aaaaaaa. [result=passed]'
-    }
-  }
-
-  /** The wait woke on the event: its run started. */
-  function woke(wait: { id: string }, heard: AutomationRunEvent) {
+  /** The wait's event starts its run; nothing yet says where the run went or that it dispatched. */
+  function wake(wait: Automation, event: AutomationRunEvent): AutomationRun {
     const automation = store.listAutomations().find((entry) => entry.id === wait.id)
     if (!automation) {
       throw new Error('Wait not found.')
     }
-    const run = store.createAutomationRun(automation, heard.occurredAt, 'event', heard)
-    store.updateAutomationRun({ runId: run.id, status: 'dispatched' })
-    return run.id
+    return store.createAutomationRun(automation, event.occurredAt, 'event', event)
   }
 
-  it("starts nothing on the state its bot's last wait woke on, and runs on anything new", () => {
-    const passed = event('ci_finished', `ci-finished:1:${HEAD}:1`)
-    const last = watch()
-    // The last wait woke on CI passing, and its run (still going) makes the next wait.
-    const run = woke(last, passed)
-    const next = watch()
-
-    expect(takingAutomation(store, next.id, passed)).toBeNull()
-    // A new result on that head, a new head, or a review still wakes it.
-    const failed = event('ci_finished', `ci-finished:1:${HEAD}:2`)
-    expect(takingAutomation(store, next.id, failed)?.id).toBe(next.id)
-    const pushed = event('ci_finished', `ci-finished:1:${'b'.repeat(40)}:1`)
-    expect(takingAutomation(store, next.id, pushed)?.id).toBe(next.id)
-    expect(takingAutomation(store, next.id, event('review', 'review-1'))?.id).toBe(next.id)
-
-    // A run that failed after it was dispatched still woke the bot.
-    store.deleteAutomation(next.id)
-    store.updateAutomationRun({ runId: run, status: 'dispatch_failed' })
-    expect(takingAutomation(store, watch().id, passed)).toBeNull()
-  })
-
-  it('still runs on state a refused or not yet started run never woke the bot on', () => {
-    const passed = event('ci_finished', `ci-finished:1:${HEAD}:1`)
-    const refused = store.createAutomationRun(watch(), passed.occurredAt, 'event', passed)
-    store.updateAutomationRun({ runId: refused.id, status: 'skipped_unavailable' })
-    const conflicted = event('pr_conflicted', 'pr-conflicted:1:482:1')
-    store.createAutomationRun(watch(), conflicted.occurredAt, 'event', conflicted)
-    const next = watch()
-
-    expect(takingAutomation(store, next.id, passed)?.id).toBe(next.id)
-    expect(takingAutomation(store, next.id, conflicted)?.id).toBe(next.id)
-  })
-
-  it('keeps what earlier waits heard after they are deleted, and through a new deadline', () => {
-    const passed = event('ci_finished', `ci-finished:1:${HEAD}:1`)
-    const first = watch()
-    woke(first, passed)
-    const second = watch()
-    store.deleteAutomation(first.id)
-    const conflicted = event('pr_conflicted', 'pr-conflicted:1:482:1')
-    woke(second, conflicted)
-    const third = watch()
-    store.updateAutomation(third.id, { once: { by: Date.now() + 2 * 60 * 60 * 1000 } })
-
-    expect(takingAutomation(store, third.id, passed)).toBeNull()
-    expect(takingAutomation(store, third.id, conflicted)).toBeNull()
-
-    // Moved to a bot that heard none of it, the wait takes it all again.
-    store.updateAutomation(third.id, {
-      bot: { botId: 'b2', runsIn: 'chat', chat: { sessionId: 'chat-2' }, resultsTo: 'chat' }
+  /** `session`'s agent took the run's prompt into a running turn; unless `unrecorded`, the run then
+   *  records that it was dispatched there, as it does once its launch returns. */
+  function took(session: string, run: AutomationRun, unrecorded = false) {
+    if (!unrecorded) {
+      store.updateAutomationRun({ runId: run.id, status: 'dispatched', chatSessionId: session })
+    }
+    const messageId = automationRunOperationId(run, 'run-message')
+    const journal = journals.get(session) ?? { submissions: [], items: [] }
+    journals.set(session, journal)
+    turns += 1
+    journal.submissions.push({
+      clientMessageId: messageId,
+      fence: 1,
+      payloadFingerprint: '',
+      dispatchState: 'accepted',
+      providerItemId: null,
+      reason: null,
+      submittedAt: NOW,
+      resolvedAt: NOW
     })
-    expect(takingAutomation(store, third.id, passed)?.id).toBe(third.id)
+    journal.items.push({
+      itemId: `turn-${turns}`,
+      revision: 1,
+      sequence: turns,
+      observedAt: NOW,
+      body: {
+        kind: 'turn',
+        turnId: `turn-${turns}`,
+        state: 'running',
+        userItemId: agentJournalSubmissionKey(messageId)
+      }
+    })
+  }
+
+  /** The chat's running turns end, as a turn does before the chat takes its next message. */
+  function turnsEnd(session: string) {
+    for (const item of journals.get(session)?.items ?? []) {
+      if (item.body.kind === 'turn') {
+        item.body.state = 'completed'
+      }
+    }
+  }
+
+  /** Each event wakes the wait or doesn't. */
+  function wakes(wait: Automation, events: AutomationRunEvent[]): boolean[] {
+    return events.map((event) => takingAutomation(store, wait.id, event)?.id === wait.id)
+  }
+
+  it("continues the run's own watch only: other chats, later requests and other bots hear it all", async () => {
+    const PR = 'stablyai/orca#54160'
+    const passed = ciFinished(PR, HEAD_A, 1, 'passed')
+    const first = await watchPr(PR, undefined)
+    const run = wake(first, passed)
+    took(CHAT, run)
+
+    const next = await watchPr(PR, CHAT)
+    const teammate = await watchPr(PR, TEAMMATE)
+    const otherBot = await watchPr(PR, CHAT, 'b2')
+    expect(wakes(next, [passed])).toEqual([false])
+    expect(wakes(teammate, [passed])).toEqual([true])
+    expect(wakes(otherBot, [passed])).toEqual([true])
+
+    // A fresh request in the same chat, once the run's turn ended.
+    turnsEnd(CHAT)
+    const later = await watchPr(PR, CHAT)
+    expect(wakes(later, [passed])).toEqual([true])
+    // Anything new still wakes the continued wait.
+    expect(
+      wakes(next, [
+        ciFinished(PR, HEAD_A, 2, 'failed'),
+        ciFinished(PR, HEAD_B, 3, 'passed'),
+        prEvent(PR, 'review', 'review-1', 'Approved.')
+      ])
+    ).toEqual([true, true, true])
   })
 
-  it("still runs on state only another bot's wait heard", () => {
-    const passed = event('ci_finished', `ci-finished:1:${HEAD}:1`)
-    woke(watch('b2'), passed)
-    const next = watch()
+  it('counts a turn that took the prompt before the run recorded it, and never an untaken one', async () => {
+    const PR = 'stablyai/orca#54160'
+    const passed = ciFinished(PR, HEAD_A, 1, 'passed')
+    // Still pending, no dispatchedAt and no chat on the run: only the turn shows it was taken.
+    took(CHAT, wake(await watchPr(PR, undefined), passed), true)
+    expect(wakes(await watchPr(PR, CHAT), [passed])).toEqual([false])
 
-    expect(takingAutomation(store, next.id, passed)?.id).toBe(next.id)
+    // Marked dispatched (even failed after), but the chat's running turn took another message.
+    turnsEnd(CHAT)
+    const untaken = wake(await watchPr(PR, undefined), passed)
+    store.updateAutomationRun({ runId: untaken.id, status: 'dispatched', chatSessionId: CHAT })
+    store.updateAutomationRun({ runId: untaken.id, status: 'dispatch_failed' })
+    const other = 'stablyai/orca#1'
+    took(CHAT, wake(await watchPr(other, undefined), ciFinished(other, HEAD_A, 1, 'passed')))
+    expect(wakes(await watchPr(PR, CHAT), [passed])).toEqual([true])
+  })
+
+  it('pass, fail, pass again and a returning head each wake the continued watch once', async () => {
+    const PR = 'stablyai/orca#54160'
+    const pass1 = ciFinished(PR, HEAD_A, 1, 'passed')
+    const fail2 = ciFinished(PR, HEAD_A, 2, 'failed')
+    let wait = await watchPr(PR, undefined)
+    const sequence = [
+      pass1,
+      fail2,
+      ciFinished(PR, HEAD_A, 3, 'passed'),
+      ciFinished(PR, HEAD_B, 4, 'failed'),
+      ciFinished(PR, HEAD_A, 5, 'passed')
+    ]
+    const told: boolean[] = []
+    for (const event of sequence) {
+      // The resend of each earlier state comes first; then the new one.
+      told.push(...wakes(wait, [pass1, event]))
+      turnsEnd(CHAT)
+      took(CHAT, wake(wait, event))
+      const ran = wait
+      wait = await watchPr(PR, CHAT)
+      // The wait that woke is deleted once its run ends.
+      store.deleteAutomation(ran.id)
+    }
+    expect(told).toEqual([true, true, false, true, false, true, false, true, false, true])
+    // The same key with another result is new state.
+    expect(wakes(wait, [ciFinished(PR, HEAD_A, 5, 'failed')])).toEqual([true])
+  })
+
+  it('a conflict resend starts nothing; a new conflict after a push does', async () => {
+    const PR = 'stablyai/orca#54050'
+    const conflicted = prConflicted(PR, 1)
+    const first = await watchPr(PR, undefined)
+    took(CHAT, wake(first, conflicted))
+    const next = await watchPr(PR, CHAT)
+    store.deleteAutomation(first.id)
+
+    expect(wakes(next, [conflicted, prConflicted(PR, 2)])).toEqual([false, true])
+  })
+
+  it('a watch that stopped following hears a restarted key again', async () => {
+    const PR = 'stablyai/orca#54160'
+    const passed = ciFinished(PR, HEAD_A, 1, 'passed')
+    const first = await watchPr(PR, undefined)
+    took(CHAT, wake(first, passed))
+    const paused = await watchPr(PR, CHAT)
+    store.deleteAutomation(first.id)
+    // Paused, nothing follows the pull request, so the connector forgets it and starts over.
+    store.updateAutomation(paused.id, { enabled: false })
+    store.updateAutomation(paused.id, { enabled: true })
+    expect(wakes(paused, [passed])).toEqual([true])
+
+    // Every wait gone: a new watch from a fresh request hears the restarted key too.
+    store.deleteAutomation(paused.id)
+    turnsEnd(CHAT)
+    expect(wakes(await watchPr(PR, CHAT), [passed])).toEqual([true])
+  })
+
+  it('a new deadline keeps what the wait heard; another bot drops it', async () => {
+    const PR = 'stablyai/orca#54160'
+    const passed = ciFinished(PR, HEAD_A, 1, 'passed')
+    took(CHAT, wake(await watchPr(PR, undefined), passed))
+    const next = await watchPr(PR, CHAT)
+    store.updateAutomation(next.id, { once: { by: NOW + 3 * 60 * 60 * 1000 } })
+    expect(wakes(next, [passed])).toEqual([false])
+
+    store.updateAutomation(next.id, {
+      bot: { botId: 'b2', runsIn: 'chat', chat: { sessionId: CHAT }, resultsTo: 'chat' }
+    })
+    expect(wakes(next, [passed])).toEqual([true])
   })
 })
