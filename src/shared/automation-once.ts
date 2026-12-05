@@ -10,8 +10,10 @@ import { groupedBy } from './collections/grouped-by'
 export type AutomationOnce = {
   by?: number
   /** Set when the run its last wait started makes it (continuedHeard): pull request state it
-   *  starts nothing on. */
+   *  starts nothing on. Host-set, like `since`. */
   heard?: string[]
+  /** When an edit last broke how it follows its pull requests (breaksFollow); absent, since made. */
+  since?: number
 }
 
 export const WAIT_EXPIRY_MS = 30 * 24 * 60 * 60 * 1000
@@ -33,7 +35,14 @@ function claimsTheRun(run: Pick<AutomationRun, 'status'>): boolean {
 
 /** Its one run has started; nothing else may start another. */
 export function onceClaimed(runs: readonly Pick<AutomationRun, 'status' | 'trigger'>[]): boolean {
-  return runs.some((run) => run.trigger !== 'manual' && claimsTheRun(run))
+  return onceClaimedRun(runs) !== undefined
+}
+
+/** The one run it started, if it has. */
+export function onceClaimedRun<R extends Pick<AutomationRun, 'status' | 'trigger'>>(
+  runs: readonly R[]
+): R | undefined {
+  return runs.find((run) => run.trigger !== 'manual' && claimsTheRun(run))
 }
 
 /** Its one run started and has since finished, however it ended. */

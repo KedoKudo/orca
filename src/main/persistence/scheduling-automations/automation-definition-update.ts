@@ -1,3 +1,4 @@
+import { breaksFollow } from '../../../shared/automation-wait-heard'
 import { retainAutomationReselectionContexts } from './automation-host-reselection'
 import { getRepoSshConnectionId } from '../../../shared/execution-host/execution-host'
 import type { Repo } from '../../../shared/repository/repo-types'
@@ -207,14 +208,19 @@ export function mergeAutomationUpdate(
   if (retainContexts && !Object.hasOwn(current, 'sourceContext')) {
     delete merged.sourceContext
   }
-  // What a wait already heard is the host's own, so a client's new deadline keeps it. A paused
-  // wait stopped following the pull request, and another bot's never heard it, so either drops it.
+  // What a wait heard, and since when it has followed, are the host's own, so a client's new
+  // deadline keeps them. Resumed, moved to another chat or person, or onto other CI or conflict
+  // rules, it follows anew: what it heard no longer holds.
   if (merged.once) {
-    const resumed = current.enabled === false && merged.enabled
-    const heard =
-      resumed || merged.bot?.botId !== current.bot?.botId ? undefined : current.once?.heard
-    const { heard: _given, ...once } = merged.once
-    merged.once = heard ? { ...once, heard } : once
+    const { heard: _heard, since: _since, ...once } = merged.once
+    const broken = breaksFollow(current, merged)
+    const heard = broken ? undefined : current.once?.heard
+    const since = broken ? merged.updatedAt : current.once?.since
+    merged.once = {
+      ...once,
+      ...(heard ? { heard } : {}),
+      ...(since !== undefined ? { since } : {})
+    }
   }
   applyAutomationSetupTrust(merged, definedUpdates, current)
   delete merged.launchSetup

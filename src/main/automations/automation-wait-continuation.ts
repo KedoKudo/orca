@@ -1,21 +1,28 @@
-// A wait made from inside the run its bot's last wait on that pull request started: what that run
-// woke on is already heard. Only the run's own turn counts, read from its chat, so another chat, a
-// later message in the same chat, or a run its chat never took makes a wait that hears it all.
+// A wait made from inside the run its bot's last wait on that pull request started, for the same
+// chat: what that wait heard, and what the run woke on, is already heard. Only the chat's current
+// turn counts when it is the one that took the run's prompt, and only when the earlier wait has
+// followed the pull request without a break since before the run. Anything else hears it all.
 import type { Automation } from '../../shared/automations/automation-definition'
 import type { ReadonlyAutomationRun } from '../../shared/automations/history/automation-run'
-import type {
-  AgentJournalRenderItem,
-  AgentJournalSnapshot
-} from '../../shared/agent-session/journal/agent-session-journal-types'
+import type { AgentJournalSnapshot } from '../../shared/agent-session/journal/agent-session-journal-types'
 import type { AgentSessionSendResult } from '../../shared/agent-session/agent-session-wire'
-import { isRunningAgentJournalTurn } from '../../shared/agent-session/lifecycle/records/agent-session-turn-record'
-import { continuedHeard, isPrStateEvent, prStateSubjects } from '../../shared/automation-wait-heard'
+import {
+  isRunningAgentJournalTurn,
+  readAgentJournalTurn
+} from '../../shared/agent-session/lifecycle/records/agent-session-turn-record'
+import { onceClaimedRun } from '../../shared/automation-once'
+import {
+  continuedHeard,
+  followsSince,
+  prStateSubjects,
+  sameRecipient
+} from '../../shared/automation-wait-heard'
 import { automationRunOperationId } from './launch/automation-run-operation'
 import { resolveChatAutomationRun } from './observation/automation-chat-run-observation'
 import { getStructuredAgentSessionHost } from '../native-chat/agent-session-wire/host/structured-agent-session-registry'
 import type { OrcaRuntimeService } from '../runtime/orca-runtime'
 
-/** The chat reads that find a run's prompt and the turn that took it. */
+/** The chat reads that find a run's prompt and whether the turn that took it is running now. */
 export type AutomationRunChatReads = {
   automationRun: (
     sessionId: string,
@@ -23,12 +30,14 @@ export type AutomationRunChatReads = {
     inputIds: readonly string[]
   ) => Promise<AgentJournalSnapshot>
   queuedSendAnswer: (sessionId: string, messageId: string) => Promise<AgentSessionSendResult | null>
-  /** A turn by its item id: the run's read returns only a turn the prompt opened. */
-  turnItem: (sessionId: string, itemId: string) => Promise<AgentJournalRenderItem | null>
+  /** The turn is the chat's newest, still running: the one any request from the chat now is from. */
+  isCurrentTurn: (sessionId: string, turnItemId: string) => Promise<boolean>
 }
 
-/** A turn still running took the prompt: opened by it, or steered into it. */
-async function runningTurnTook(
+type NewWait = Pick<Automation, 'bot' | 'on' | 'once'> & { enabled?: boolean }
+
+/** The chat's current turn took the prompt: an accepted send that opened it or was steered into it. */
+async function currentTurnTook(
   chat: AutomationRunChatReads,
   sessionId: string,
   messageId: string
@@ -41,13 +50,15 @@ async function runningTurnTook(
   if (!submission || submission.dispatchState !== 'accepted') {
     return false
   }
-  const joined = submission.answeredInTurn?.turnItemId
-  const turn = turnItem ?? (joined ? await chat.turnItem(sessionId, joined) : null)
-  return isRunningAgentJournalTurn(turn?.body)
+  if (turnItem && !isRunningAgentJournalTurn(turnItem.body)) {
+    return false
+  }
+  const took = turnItem?.itemId ?? submission.answeredInTurn?.turnItemId
+  return took !== undefined && (await chat.isCurrentTurn(sessionId, took))
 }
 
-/** What a wait made now in `callerSessionId` has already heard, when that chat's running turn is
- *  the run its bot's last wait on the pull request started; empty otherwise. */
+/** What a wait made now in `callerSessionId` has already heard, when that chat's current turn is
+ *  the run its bot's last wait on the pull request started, for the same chat; empty otherwise. */
 export async function heardFromCallerTurn(
   deps: {
     automations: readonly Automation[]
@@ -55,37 +66,42 @@ export async function heardFromCallerTurn(
     chat: AutomationRunChatReads
   },
   callerSessionId: string | undefined,
-  wait: Pick<Automation, 'bot' | 'on' | 'once'>
+  wait: NewWait
 ): Promise<string[]> {
   const subjects = prStateSubjects(wait)
-  if (!callerSessionId || !wait.once || !wait.bot || subjects.size === 0) {
+  // A wait for a new conversation, or a paused one, tells someone who never heard it.
+  if (
+    !callerSessionId ||
+    !wait.once ||
+    wait.enabled === false ||
+    wait.bot?.runsIn !== 'chat' ||
+    subjects.size === 0
+  ) {
     return []
   }
-  const waits = new Map(
-    deps.automations
-      .filter((entry) => entry.once && entry.bot?.botId === wait.bot?.botId)
-      .map((entry) => [entry.id, entry])
+  const donors = deps.automations.filter(
+    (entry) =>
+      entry.once &&
+      entry.enabled &&
+      sameRecipient(entry.bot, wait.bot) &&
+      [...prStateSubjects(entry)].some((subject) => subjects.has(subject))
   )
-  if (waits.size === 0) {
+  if (donors.length === 0) {
     return []
   }
-  const ran = [...deps.runs([...waits.keys()]).values()]
-    .flat()
-    .filter(
-      (run) =>
-        // Not by its chat: the turn can make the wait before the run records where it went.
-        run.trigger === 'event' &&
-        run.event !== undefined &&
-        isPrStateEvent(run.event) &&
-        subjects.has(run.event.subject?.toLowerCase() ?? '')
-    )
-    .sort((a, b) => b.createdAt - a.createdAt)
+  const runs = deps.runs(donors.map((donor) => donor.id))
+  const ran = donors
+    .flatMap((donor) => {
+      const run = onceClaimedRun(runs.get(donor.id) ?? [])
+      // A run from before a pause or move may have heard state the cloud has since forgotten.
+      return run && run.createdAt >= followsSince(donor) ? [{ donor, run }] : []
+    })
+    .sort((a, b) => b.run.createdAt - a.run.createdAt)
   try {
-    for (const run of ran) {
+    for (const { donor, run } of ran) {
       const messageId = automationRunOperationId(run, 'run-message')
-      const from = waits.get(run.automationId)
-      if (from && run.event && (await runningTurnTook(deps.chat, callerSessionId, messageId))) {
-        return continuedHeard(wait, from, run.event)
+      if (await currentTurnTook(deps.chat, callerSessionId, messageId)) {
+        return continuedHeard(wait, donor, run.event)
       }
     }
   } catch (error) {
@@ -105,9 +121,9 @@ export async function heardFromCaller(
     | 'listAutomationRunsByAutomation'
   >,
   callerSessionId: string | undefined,
-  wait: Pick<Automation, 'bot' | 'on' | 'once'>
+  wait: NewWait
 ): Promise<string[]> {
-  if (!callerSessionId || !wait.once || !wait.bot || prStateSubjects(wait).size === 0) {
+  if (!callerSessionId || !wait.once || wait.bot?.runsIn !== 'chat') {
     return []
   }
   await runtime.ensureStructuredAgentSessionHost().catch(() => undefined)
@@ -122,9 +138,14 @@ export async function heardFromCaller(
       chat: {
         automationRun: chat.automationRun,
         queuedSendAnswer: chat.queuedSendAnswer,
-        turnItem: async (sessionId, itemId) => {
+        isCurrentTurn: async (sessionId, turnItemId) => {
           const reads = await chat.journalReads(sessionId)
-          return await reads.item(await reads.canonicalItemId(itemId))
+          const [running, took] = await Promise.all([
+            reads.runningTurn({ root: true }),
+            reads.canonicalItemId(turnItemId).then((itemId) => reads.item(itemId))
+          ])
+          const turn = readAgentJournalTurn(took?.body)
+          return running !== null && turn?.turnId === running.turnId
         }
       }
     },
