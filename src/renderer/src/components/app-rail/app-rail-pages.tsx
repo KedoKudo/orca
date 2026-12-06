@@ -9,6 +9,7 @@ import {
   pluginPanelNameKey,
   resolvePluginPanelIcon
 } from '@/components/right-sidebar/plugin-panels/plugin-panel-activity-items'
+import { useRevealCurrentControl } from '@/components/sidebar/worktree-list/navigation/ScrollToCurrentWorkspaceToolbarButton'
 import type { AppRailCustomizeRow } from './app-rail-menu-focus'
 import {
   APP_RAIL_DESTINATION_IDS,
@@ -72,6 +73,7 @@ export function useAppRailPages(): {
   const pluginPanels = usePluginPagePanels()
   const hiddenPluginPages = useAppStore(selectHiddenPluginRailPagesKey).split(',')
   const currentPluginPage = useAppStore(selectCurrentPluginRailPage)
+  const revealCurrent = useRevealCurrentControl()
 
   // The list rows' labels, so the rail reads the same.
   const destinationLabel = (id: AppRailDestinationId): string => {
@@ -96,6 +98,10 @@ export function useAppRailPages(): {
     t('appRail.activity', 'Activity'),
     t('appRail.more', 'More'),
     t('appRail.customize', 'Customize'),
+    // Reveal current names its off-state reason too, so both of its names are taken.
+    revealCurrent.label,
+    revealCurrent.ariaLabel,
+    t('auto.components.sidebar.SidebarToolbar.49f62c5665', 'Workspace board'),
     t('appRail.account', 'Account'),
     t('auto.components.sidebar.SidebarSettingsHelpMenu.a428c25998', 'Settings')
   ]
